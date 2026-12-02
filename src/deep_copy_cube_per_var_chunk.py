@@ -225,6 +225,63 @@ def _compute_radar_mask(cube, total_layers):
    return np.isin(group_ids, list(RADAR_GROUP_IDS))
 
 
+def _parse_sensor_groups(labels):
+   """Map sensor-group labels (e.g. 'S1') to their sensors.SensorGroup ids,
+   failing on an unknown label before any S3 work starts -- a typo would
+   otherwise silently exclude nothing.
+
+   Args:
+      labels (list of str): sensors.SensorGroup.label values.
+
+   Returns:
+      list of int: matching sensors.SensorGroup.id values, in input order.
+   """
+   label_to_id = {group.label: group_id for group_id, group in sensors.ALL_GROUPS.items()}
+   unknown = [label for label in labels if label not in label_to_id]
+   if unknown:
+      raise ValueError(
+         f'Unknown sensor group label(s) {unknown}; expected any of '
+         f'{sorted(label_to_id)}'
+      )
+
+   return [label_to_id[label] for label in labels]
+
+
+def _drop_sensor_groups(cube, group_ids):
+   """Drop every layer whose granule belongs to one of `group_ids`.
+
+   Classifies the same way as _compute_radar_mask() (an unrecognized sensor
+   raises KeyError). A boolean mask keeps the remaining layers in their
+   original mid_date order.
+
+   Args:
+      cube (xr.Dataset): the virtual datacube.
+      group_ids (list of int): sensors.SensorGroup ids to exclude; empty
+         returns `cube` unchanged.
+
+   Returns:
+      xr.Dataset: `cube` without the excluded layers.
+   """
+   if not group_ids:
+      return cube
+
+   sensor_info = cube[[ImgPairInfo.mission_img1, ImgPairInfo.satellite_img1]].load()
+   layer_group_ids = SensorExcludeFilter.map_sensor_to_group(
+      sensor_info[ImgPairInfo.satellite_img1].values,
+      sensor_info[ImgPairInfo.mission_img1].values
+   )
+   is_excluded = np.isin(layer_group_ids, group_ids)
+
+   excluded_labels = [sensors.ALL_GROUPS[group_id].label for group_id in group_ids]
+   logging.info(
+      f'Excluding {np.count_nonzero(is_excluded)} of {is_excluded.size} layers '
+      f'belonging to sensor group(s) {excluded_labels}; keeping '
+      f'{np.count_nonzero(~is_excluded)}'
+   )
+
+   return cube.isel({utils.Coords.TIME: ~is_excluded})
+
+
 def _fill_nan_in_place(values, fill_value):
    """Replace NaN in `values` with `fill_value` in place -- byte-identical to
    xarray's CF encoder (CFMaskCoder.encode), but without its allocations. A
@@ -1178,7 +1235,8 @@ def deep_copy_cube_per_var_chunk(
    num_load_workers=None,
    progress_dir=None,
    keep_progress_markers=False,
-   save_duplicate_time_granules=False
+   save_duplicate_time_granules=False,
+   exclude_sensor_groups=()
 ):
    """Materialize `input_store` into a real zarr v3 datacube at
    `output_store`. For an s3:// `output_store`, uploads each whole zarr
@@ -1232,7 +1290,16 @@ def deep_copy_cube_per_var_chunk(
          local JSON file (`{output_store}` basename with any trailing
          '.zarr' dropped, plus '_duplicateTime.json') when the
          duplicate-time-value check fails. False skips the write.
+      exclude_sensor_groups (list of str): sensors.SensorGroup labels
+         (e.g. ['S1']) whose layers are dropped from the virtual cube
+         before anything is written; empty keeps every layer. Creation
+         only -- not recorded in run_config.json and ignored on the update
+         path, since an excluded group is restored by regenerating the
+         store from scratch.
    """
+   # Before any S3 work, so a bad label fails fast.
+   exclude_group_ids = _parse_sensor_groups(exclude_sensor_groups)
+
    _cleanup_local_zarr_stores()
 
    is_s3_output = output_store.startswith(utils.S3_PREFIX)
@@ -1283,6 +1350,12 @@ def deep_copy_cube_per_var_chunk(
             "re-derived from the creation run's recorded run_config.json, "
             'and every new layer is always processed'
          )
+      if exclude_sensor_groups:
+         logging.warning(
+            f'--exclude-sensor-groups {list(exclude_sensor_groups)} is '
+            'creation-only and ignored for an update -- every new layer '
+            'is appended regardless of sensor group'
+         )
       _update_existing_cube(
          input_store, output_store, bucket_prefix, progress,
          local_staging_dir, num_load_workers, keep_progress_markers,
@@ -1293,13 +1366,30 @@ def deep_copy_cube_per_var_chunk(
    total_layers = cube.sizes[utils.Coords.TIME]
    logging.info(f'Opened virtual cube {input_store}: {total_layers} layers')
 
-   if num_layers > 0 and num_layers < total_layers:
-      logging.info(f'Limiting to first {num_layers} of {total_layers} layers (--num-layers)')
-      total_layers = num_layers
-
    if total_layers == 0:
       logging.info(f'{input_store} has no layers, nothing to deep-copy')
       return
+
+   # Before total_layers is finalized, so everything downstream (--num-layers
+   # cap, run_config.json, radar mask, template) sees only the kept layers.
+   if exclude_group_ids:
+      unfiltered_layers = total_layers
+      cube = _drop_sensor_groups(cube, exclude_group_ids)
+      total_layers = cube.sizes[utils.Coords.TIME]
+
+      if total_layers == 0:
+         # Returns before any store, progress config or marker is written,
+         # so a later run without the exclusion starts as a fresh creation.
+         logging.warning(
+            f'All {unfiltered_layers} layers of {input_store} belong to '
+            f'excluded sensor group(s) {list(exclude_sensor_groups)}; no '
+            f'store created at {output_store}'
+         )
+         return
+
+   if num_layers > 0 and num_layers < total_layers:
+      logging.info(f'Limiting to first {num_layers} of {total_layers} layers (--num-layers)')
+      total_layers = num_layers
 
    # Reconcile against (or establish) the recorded run configuration before
    # anything downstream consumes total_layers -- validate_config() can clamp
@@ -1635,6 +1725,19 @@ if __name__ == '__main__':
          'plus "_duplicateTime.json" [%(default)s].'
    )
 
+   parser.add_argument(
+      '--exclude-sensor-groups',
+      type=json.loads,
+      default=[],
+      help='JSON list of sensor group labels (sensors.SensorGroup.label, '
+         'e.g. \'["S1"]\') whose layers are dropped from the virtual cube '
+         'before deep-copying. Creation only: not recorded in '
+         'run_config.json and ignored when --progress-dir marks '
+         '--output-store complete (update path). A retry must pass the '
+         'same value. If every layer is excluded, no store is created. '
+         '[%(default)s meaning to keep all layers].'
+   )
+
    args = parser.parse_args()
    logging.info(f'Command: {sys.argv}')
    logging.info(f'Using command-line arguments: {args}')
@@ -1652,7 +1755,8 @@ if __name__ == '__main__':
       args.num_load_workers,
       args.progress_dir,
       args.keep_progress_markers,
-      args.save_duplicate_time_granules
+      args.save_duplicate_time_granules,
+      args.exclude_sensor_groups
    )
 
    elapsed_time = time.time() - start_time

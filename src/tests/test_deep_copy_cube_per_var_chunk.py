@@ -96,6 +96,7 @@ import zarr
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import sensors
 import utils
 import deep_copy_cube_per_var_chunk as dcpvc
 import deep_copy_cube_progress as dcp
@@ -1806,6 +1807,121 @@ class TestTimeCollisionsDeduplication:
         # between the value checked and the value a real re-encode produces.
         assert len(set(final_encoded.tolist())) == len(times)
         assert set(final_encoded.tolist()) == taken
+
+
+# ---------------------------------------------------------------------------
+# --exclude-sensor-groups: dropping whole sensor groups (S1 for now) from the
+# virtual cube before deep-copying.
+# ---------------------------------------------------------------------------
+
+# One layer per group, in mid_date order: S1, S2, Landsat 8, NISAR, S1.
+MIXED_MISSIONS = ['S', 'S', 'L', 'N', 'S']
+MIXED_SATELLITES = ['1A', '2A', '8', '1', '1B']
+
+
+def _make_mixed_sensor_cube(missions=MIXED_MISSIONS, satellites=MIXED_SATELLITES):
+    num_layers = len(missions)
+    return xr.Dataset(
+        data_vars={
+            Vars.url: (('time',), np.array([f'granule_{i}.nc' for i in range(num_layers)])),
+            ImgPairInfo.mission_img1: (('time',), np.array(missions)),
+            ImgPairInfo.satellite_img1: (('time',), np.array(satellites)),
+        },
+        coords={
+            utils.Coords.TIME: (
+                np.datetime64('2020-01-01') + np.arange(num_layers).astype('timedelta64[D]')
+            ).astype('datetime64[ns]'),
+        },
+    ).chunk({utils.Coords.TIME: 1})
+
+
+class TestParseSensorGroups:
+
+    def test_empty_list(self):
+        assert dcpvc._parse_sensor_groups([]) == []
+
+    def test_s1_label(self):
+        assert dcpvc._parse_sensor_groups(['S1']) == [sensors.SENTINEL1.id]
+
+    def test_unknown_label_raises(self):
+        with pytest.raises(ValueError, match='Unknown sensor group'):
+            dcpvc._parse_sensor_groups(['S1', 'Sentinel1'])
+
+
+class TestDropSensorGroups:
+
+    def test_empty_group_ids_returns_cube_unchanged(self):
+        cube = _make_mixed_sensor_cube()
+        assert dcpvc._drop_sensor_groups(cube, []) is cube
+
+    def test_drops_s1_and_keeps_order(self):
+        cube = _make_mixed_sensor_cube()
+
+        filtered = dcpvc._drop_sensor_groups(cube, [sensors.SENTINEL1.id])
+
+        # NISAR's '1' must not be mistaken for Sentinel-1's '1' -- the
+        # (mission, sensor) composite key keeps them apart.
+        assert filtered[Vars.url].values.tolist() == ['granule_1.nc', 'granule_2.nc', 'granule_3.nc']
+        np.testing.assert_array_equal(
+            filtered[utils.Coords.TIME].values, cube[utils.Coords.TIME].values[[1, 2, 3]]
+        )
+
+    def test_all_excluded_gives_zero_layers(self):
+        cube = _make_mixed_sensor_cube(missions=['S', 'S'], satellites=['1A', '1C'])
+
+        filtered = dcpvc._drop_sensor_groups(cube, [sensors.SENTINEL1.id])
+
+        assert filtered.sizes[utils.Coords.TIME] == 0
+
+    def test_unknown_sensor_raises(self):
+        cube = _make_mixed_sensor_cube(missions=['S', 'X'], satellites=['1A', '9'])
+
+        with pytest.raises(KeyError):
+            dcpvc._drop_sensor_groups(cube, [sensors.SENTINEL1.id])
+
+
+class TestDeepCopyExcludeSensorGroups:
+
+    def test_unknown_label_fails_before_opening_cube(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            dcpvc, 'open_virtual_cube',
+            lambda *a, **k: pytest.fail('must not open the input cube; validation comes first')
+        )
+
+        with pytest.raises(ValueError, match='Unknown sensor group'):
+            _run(tmp_path, exclude_sensor_groups=['bogus'])
+
+    def test_all_excluded_creates_nothing(self, tmp_path, monkeypatch):
+        # Every layer of the synthetic cube is S2.
+        fake_fs = _FakeFS()
+        copied_to = _install_local_only_run(monkeypatch, fake_fs)
+
+        _run(tmp_path, progress_dir=PROGRESS_DIR, exclude_sensor_groups=['S2'])
+
+        assert copied_to == []
+        assert fake_fs.paths == set()
+        assert not (tmp_path / 'local.zarr').exists()
+
+    def test_local_output_drops_excluded_layers(self, tmp_path, monkeypatch):
+        # A local output store: no staging, no progress, no S3 involved.
+        cube = _make_synthetic_virtual_cube()
+        cube[ImgPairInfo.mission_img1] = (('time',), np.array(['S', 'L', 'S', 'S']))
+        cube[ImgPairInfo.satellite_img1] = (('time',), np.array(['1A', '8', '2A', '1B']))
+        monkeypatch.setattr(dcpvc, 'open_virtual_cube', lambda *a, **k: cube)
+        output_store = str(tmp_path / 'out.zarr')
+
+        dcpvc.deep_copy_cube_per_var_chunk(
+            input_store='unused', output_store=output_store, bucket_prefix='s3://unused/',
+            time_chunk=2, xy_chunk=4, time_chunk_1d=2,
+            exclude_sensor_groups=['S1'],
+        )
+
+        written = xr.open_zarr(output_store, consolidated=False)
+        assert written.sizes[utils.Coords.TIME] == 2
+        assert written[Vars.url].values.tolist() == ['granule_1.nc', 'granule_2.nc']
+        np.testing.assert_array_equal(
+            written['vx'].values, cube['vx'].values[[1, 2]]
+        )
 
 
 if __name__ == "__main__":
