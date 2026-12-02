@@ -88,6 +88,7 @@ JOB_COMMAND = [
    "--local-staging-dir", "Ref::localStagingDir",
    "--progress-dir", "Ref::progressDir",
    "--num-load-workers", "Ref::numLoadWorkers",
+   "--exclude-sensor-groups", "Ref::excludeSensorGroups",
 ]
 # Defaults for the Ref:: placeholders (copy from the existing job definition's
 # "parameters" field). Any placeholder with no default must be supplied at
@@ -109,6 +110,10 @@ VIRTUAL_CUBE_JOB_COMMAND = [
    "--threads", "Ref::threads",
    "--use-searchAPI",
 ]
+# Defaults for the virtual-cube job definition's Ref:: placeholders. Kept
+# separate from JOB_PARAMETERS so deep-copy-only defaults don't leak into
+# this job definition.
+VIRTUAL_CUBE_JOB_PARAMETERS: dict[str, str] = {}
 
 
 def use_existing_instance_profile(
@@ -303,7 +308,7 @@ class DatacubesBatchStack(Stack):
                execution_role=execution_role,
                environment={"AWS_RETRY_MODE": "adaptive"},
          ),
-         parameters=JOB_PARAMETERS or None,
+         parameters=VIRTUAL_CUBE_JOB_PARAMETERS or None,
          retry_attempts=5,
          retry_strategies=[
                # Retry Spot reclamation ("Host EC2*"), exit on real failures
