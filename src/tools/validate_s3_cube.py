@@ -78,14 +78,21 @@ against codec-level corruption of an otherwise-complete object.
 Usage example:
 python src/tools/validate_s3_cube.py \
    --cube-url s3://its-live-data/path/to/my_deep_copy_cube.zarr
+
+A local store works too (--verify-granule-data still fetches the source
+granules from S3 anonymously):
+python src/tools/validate_s3_cube.py \
+   --cube-url /path/to/my_deep_copy_cube.zarr
 """
 import argparse
 import itertools
 import logging
+import os
 import random
 import sys
 from math import ceil
 
+import fsspec
 import numpy as np
 import pandas as pd
 import s3fs
@@ -107,6 +114,33 @@ logging.basicConfig(
 
 def _add(findings, level, variable, message):
    findings.append({'level': level, 'variable': variable, 'message': message})
+
+
+def _is_s3(cube_url):
+   return cube_url.startswith(utils.S3_PREFIX)
+
+
+def _storage_options(cube_url):
+   """Anonymous S3 access for s3:// URLs; None for a local path (zarr/xarray
+   reject storage_options for a local store)."""
+   return {'anon': True} if _is_s3(cube_url) else None
+
+
+def _make_fs(cube_url):
+   """Filesystem used to list a store's chunk objects: anonymous S3 for
+   s3:// URLs, the local filesystem otherwise."""
+   if _is_s3(cube_url):
+      return s3fs.S3FileSystem(anon=True)
+   return fsspec.filesystem('file')
+
+
+def _store_base(cube_url):
+   """Path prefix `fs.find()` expects for this store: bucket/key for S3
+   (no scheme), an absolute path for a local store (matches the absolute
+   paths LocalFileSystem.find() returns)."""
+   if _is_s3(cube_url):
+      return cube_url.replace(utils.S3_PREFIX, '').rstrip('/')
+   return os.path.abspath(cube_url)
 
 
 @itslive_utils.retry_decorator(max_retries=5)
@@ -384,8 +418,8 @@ def _check_consolidated_metadata(cube_url, findings):
    """
    try:
       consolidated = zarr.open_group(
-         cube_url, mode='r', zarr_format=3, storage_options={'anon': True},
-         use_consolidated=True
+         cube_url, mode='r', zarr_format=3,
+         storage_options=_storage_options(cube_url), use_consolidated=True
       )
    except Exception as exc:
       _add(findings, 'ERROR', '(root)', f'failed to open store with consolidated metadata: {exc}')
@@ -393,8 +427,8 @@ def _check_consolidated_metadata(cube_url, findings):
 
    try:
       live = zarr.open_group(
-         cube_url, mode='r', zarr_format=3, storage_options={'anon': True},
-         use_consolidated=False
+         cube_url, mode='r', zarr_format=3,
+         storage_options=_storage_options(cube_url), use_consolidated=False
       )
    except Exception as exc:
       _add(findings, 'ERROR', '(root)', f'failed to open store without consolidated metadata: {exc}')
@@ -862,7 +896,7 @@ def _verify_random_layers(
 
    cube_decoded = xr.open_dataset(
       cube_url, engine='zarr', zarr_format=3, consolidated=True,
-      backend_kwargs={'storage_options': {'anon': True}}
+      backend_kwargs={'storage_options': _storage_options(cube_url)}
    )
    cube_x = ds[utils.Coords.X]
    cube_y = ds[utils.Coords.Y]
@@ -945,7 +979,8 @@ def validate_cube(cube_url, verify_granule_data=False, num_random_layers=10, see
 
    ds = xr.open_dataset(
       cube_url, engine='zarr', zarr_format=3, consolidated=True,
-      mask_and_scale=False, backend_kwargs={'storage_options': {'anon': True}}
+      mask_and_scale=False,
+      backend_kwargs={'storage_options': _storage_options(cube_url)}
    )
    _check_coordinate_sanity(ds, findings)
    _check_shape_consistency(group, findings)
@@ -953,8 +988,8 @@ def validate_cube(cube_url, verify_granule_data=False, num_random_layers=10, see
    total_layers = group[utils.Coords.TIME].shape[0]
    is_radar, radar_status = _compute_is_radar(group, total_layers, findings)
 
-   base = cube_url.replace(utils.S3_PREFIX, '').rstrip('/')
-   fs = s3fs.S3FileSystem(anon=True)
+   base = _store_base(cube_url)
+   fs = _make_fs(cube_url)
    for var_name in sorted(group.array_keys()):
       if var_name in (utils.Coords.TIME, utils.Coords.X, utils.Coords.Y):
          # Written once, up front, as part of the store's skeleton -- never
@@ -987,7 +1022,7 @@ def main():
       '--cube-url',
       type=str,
       required=True,
-      help='s3:// URL of the deep-copy Zarr v3 store to validate.'
+      help='s3:// URL or local path of the deep-copy Zarr v3 store to validate.'
    )
    parser.add_argument(
       '--show-info',
