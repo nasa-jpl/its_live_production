@@ -44,6 +44,7 @@ import sys
 from deep_copy_cube import get_virtual_cube_num_layers
 from itscube_types import BatchVars
 from itslive_mosaics_types import GeoJsonVars
+import sensors
 from utils import File, S3_PREFIX
 
 
@@ -66,6 +67,10 @@ class DeepCopyCubeBatch:
     # definition's allocated vCPUs (see src/aws/cdk/cubes/env/app.py
     # JOB_VCPUS).
     NUM_LOAD_WORKERS = 32
+
+    # JSON list of sensor group labels passed through as
+    # deep_copy_cube_per_var_chunk.py's --exclude-sensor-groups.
+    EXCLUDE_SENSOR_GROUPS = '[]'
 
     # Cubes whose source icechunk repo has more layers than this are routed
     # to batch_queue_64gb instead of batch_queue -- same size-tiered-queue
@@ -225,6 +230,7 @@ class DeepCopyCubeBatch:
                     'localStagingDir': zarr_filename,
                     'progressDir': self.progress_dir,
                     'numLoadWorkers': str(num_workers),
+                    'excludeSensorGroups': DeepCopyCubeBatch.EXCLUDE_SENSOR_GROUPS,
                 }
 
                 logging.info(f'grep : {cube_params}')
@@ -423,6 +429,16 @@ def parse_args():
             "(deep_copy_cube_per_var_chunk.py's --num-load-workers) [%(default)d]"
     )
     parser.add_argument(
+        '--excludeSensorGroups',
+        type=str,
+        action='store',
+        default='[]',
+        help="JSON list of sensor group labels (e.g. '[\"S1\"]') whose layers "
+            "each job drops from the virtual cube before deep-copying "
+            "(deep_copy_cube_per_var_chunk.py's --exclude-sensor-groups) "
+            "[%(default)s meaning to keep all layers]."
+    )
+    parser.add_argument(
         '-o', '--outputJobFile',
         type=str,
         action='store',
@@ -487,6 +503,20 @@ def parse_args():
     logging.info(f"Parsed out command-line arguments: {args}")
 
     DeepCopyCubeBatch.NUM_LOAD_WORKERS = args.numLoadWorkers
+
+    # Validate and normalize here, so a bad label fails before any job is
+    # submitted rather than in every job.
+    exclude_sensor_groups = json.loads(args.excludeSensorGroups)
+    known_labels = {group.label for group in sensors.ALL_GROUPS.values()}
+    unknown_labels = [label for label in exclude_sensor_groups if label not in known_labels]
+    if unknown_labels:
+        raise ValueError(
+            f'Unknown --excludeSensorGroups label(s) {unknown_labels}; '
+            f'expected any of {sorted(known_labels)}'
+        )
+    DeepCopyCubeBatch.EXCLUDE_SENSOR_GROUPS = json.dumps(exclude_sensor_groups)
+    if exclude_sensor_groups:
+        logging.info(f"Excluding sensor group(s) from every cube: {exclude_sensor_groups}")
 
     epsg_codes = list(map(str, json.loads(args.epsgCode))) if args.epsgCode is not None else None
     if epsg_codes and len(epsg_codes):
