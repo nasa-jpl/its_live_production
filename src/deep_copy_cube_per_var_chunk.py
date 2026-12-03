@@ -1017,7 +1017,7 @@ def _find_incomplete_update(creation_progress):
 
 def _update_existing_cube(
    input_store, output_store, bucket_prefix, progress, local_staging_dir,
-   num_load_workers=None, keep_progress_markers=False
+   num_load_workers=None, keep_progress_markers=False, exclude_group_ids=()
 ):
    """Append any layers new to the virtual cube onto an existing, fully
    created deep-copy store, resumably and without a separate backup step
@@ -1038,6 +1038,10 @@ def _update_existing_cube(
          .load() call (None leaves dask's own default).
       keep_progress_markers (bool): keep this update's own progress
          markers instead of removing them on success.
+      exclude_group_ids (list of int): sensors.SensorGroup ids dropped from
+         the virtual cube before its layers are counted, so the count is
+         comparable to a store created with the same exclusion. Must match
+         the creation run's exclusion, else the counts disagree.
    """
    verify_output_store_exists(output_store)
 
@@ -1058,6 +1062,10 @@ def _update_existing_cube(
    cube = open_virtual_cube(input_store, bucket_prefix)
    new_total_layers = cube.sizes[utils.Coords.TIME]
    logging.info(f'Opened virtual cube {input_store}: {new_total_layers} layers')
+
+   if exclude_group_ids:
+      cube = _drop_sensor_groups(cube, exclude_group_ids)
+      new_total_layers = cube.sizes[utils.Coords.TIME]
 
    incomplete = _find_incomplete_update(progress)
    if incomplete is not None:
@@ -1292,10 +1300,10 @@ def deep_copy_cube_per_var_chunk(
          duplicate-time-value check fails. False skips the write.
       exclude_sensor_groups (list of str): sensors.SensorGroup labels
          (e.g. ['S1']) whose layers are dropped from the virtual cube
-         before anything is written; empty keeps every layer. Creation
-         only -- not recorded in run_config.json and ignored on the update
-         path, since an excluded group is restored by regenerating the
-         store from scratch.
+         before anything is written; empty keeps every layer. Not recorded
+         in run_config.json: pass the same value on update runs so the
+         virtual cube's layer count is compared like-for-like with the
+         existing store.
    """
    # Before any S3 work, so a bad label fails fast.
    exclude_group_ids = _parse_sensor_groups(exclude_sensor_groups)
@@ -1350,15 +1358,10 @@ def deep_copy_cube_per_var_chunk(
             "re-derived from the creation run's recorded run_config.json, "
             'and every new layer is always processed'
          )
-      if exclude_sensor_groups:
-         logging.warning(
-            f'--exclude-sensor-groups {list(exclude_sensor_groups)} is '
-            'creation-only and ignored for an update -- every new layer '
-            'is appended regardless of sensor group'
-         )
       _update_existing_cube(
          input_store, output_store, bucket_prefix, progress,
          local_staging_dir, num_load_workers, keep_progress_markers,
+         exclude_group_ids,
       )
       return
 
@@ -1731,10 +1734,10 @@ if __name__ == '__main__':
       default=[],
       help='JSON list of sensor group labels (sensors.SensorGroup.label, '
          'e.g. \'["S1"]\') whose layers are dropped from the virtual cube '
-         'before deep-copying. Creation only: not recorded in '
-         'run_config.json and ignored when --progress-dir marks '
-         '--output-store complete (update path). A retry must pass the '
-         'same value. If every layer is excluded, no store is created. '
+         'before deep-copying. Not recorded in run_config.json: '
+         'also applied on the update path (when --progress-dir marks '
+         '--output-store complete) so layer counts are compared '
+         'like-for-like. A retry or update must pass the same value. If every layer is excluded, no store is created. '
          '[%(default)s meaning to keep all layers].'
    )
 
