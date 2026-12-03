@@ -80,6 +80,7 @@ import time
 import warnings
 from datetime import datetime
 
+import dask.array as da
 import numpy as np
 import s3fs
 import xarray as xr
@@ -152,6 +153,11 @@ RADAR_ONLY_VARS = {Vars.m11, Vars.m12, Vars.vr, Vars.va}
 RADAR_GROUP_IDS = {sensors.SENTINEL1.id, sensors.NISAR.id}
 
 
+# Time-chunk of _filtered_view()'s never-computed 3D placeholders; only bounds
+# the template write's task count.
+PLACEHOLDER_TIME_CHUNK = 20000
+
+
 def _cleanup_local_zarr_stores():
    """Remove every top-level *.zarr entry in the current working directory.
 
@@ -170,7 +176,7 @@ def _cleanup_local_zarr_stores():
 
 
 @itslive_utils.retry_decorator(max_retries=5)
-def _load_batch(cube, var_name, start, stop, num_load_workers=None):
+def _load_batch(cube, var_name, start, stop, num_load_workers=None, kept_idx=None):
    """Materialize `var_name`'s [start:stop) time slice from `cube`, retrying
    on any exception -- icechunk's s3_store() (unlike obstore.S3Store used
    elsewhere in this pipeline) has no retry/backoff of its own.
@@ -183,14 +189,34 @@ def _load_batch(cube, var_name, start, stop, num_load_workers=None):
       num_load_workers (int): dask threaded-scheduler size for this
          .load() call; each granule is one dask task. None leaves
          dask's own default (CPU core count).
+      kept_idx (np.ndarray): when `cube` is the unfiltered source cube,
+         the source-layer index of every output layer (see
+         _kept_layer_indices()); [start:stop) then counts output layers.
+         Selected as a basic slice over just this batch's source range
+         plus a small in-range pick, so the dask graph never sees a
+         cube-wide fancy index. None means `cube` is already in output
+         order.
    """
    load_kwargs = {'scheduler': 'threads'}
    if num_load_workers is not None:
       load_kwargs['num_workers'] = num_load_workers
 
-   return cube[[var_name]].isel(
-      {utils.Coords.TIME: slice(start, stop)}
-   ).drop_vars(
+   if kept_idx is None:
+      selected = cube[[var_name]].isel({utils.Coords.TIME: slice(start, stop)})
+   else:
+      # Get all cube layer indices to be kept
+      source_idx = kept_idx[start:stop]
+      first = int(source_idx[0])
+
+      # Span of all original cube layer indices, including excluded ones
+      span = int(source_idx[-1]) + 1 - first
+      selected = cube[[var_name]].isel({utils.Coords.TIME: slice(first, first + span)})
+      # If any of the indices are skipped in the span, then compute indices
+      # relative to the  positions relative to the slice
+      if source_idx.size != span:
+         selected = selected.isel({utils.Coords.TIME: source_idx - first})
+
+   return selected.drop_vars(
       [utils.Coords.TIME, utils.Coords.Y, utils.Coords.X], errors='ignore'
    ).load(**load_kwargs)
 
@@ -247,23 +273,27 @@ def _parse_sensor_groups(labels):
    return [label_to_id[label] for label in labels]
 
 
-def _drop_sensor_groups(cube, group_ids):
-   """Drop every layer whose granule belongs to one of `group_ids`.
+def _kept_layer_indices(cube, group_ids):
+   """Source-layer indices of every layer NOT belonging to `group_ids`.
 
    Classifies the same way as _compute_radar_mask() (an unrecognized sensor
-   raises KeyError). A boolean mask keeps the remaining layers in their
-   original mid_date order.
+   raises KeyError). Returns indices rather than a filtered cube: a boolean
+   isel() over the dask-backed cube (one chunk per granule) inflates every
+   variable's task graph -- measured 289 s and 400k -> 680k tasks per
+   variable at 400k layers, which OOMs the template write. See
+   _filtered_view() and _load_batch(kept_idx=).
 
    Args:
       cube (xr.Dataset): the virtual datacube.
       group_ids (list of int): sensors.SensorGroup ids to exclude; empty
-         returns `cube` unchanged.
+         returns None.
 
    Returns:
-      xr.Dataset: `cube` without the excluded layers.
+      np.ndarray of int, or None: ascending (original mid_date order)
+         source indices of the kept layers; None when nothing is excluded.
    """
    if not group_ids:
-      return cube
+      return None
 
    sensor_info = cube[[ImgPairInfo.mission_img1, ImgPairInfo.satellite_img1]].load()
    layer_group_ids = SensorExcludeFilter.map_sensor_to_group(
@@ -279,7 +309,47 @@ def _drop_sensor_groups(cube, group_ids):
       f'{np.count_nonzero(~is_excluded)}'
    )
 
-   return cube.isel({utils.Coords.TIME: ~is_excluded})
+   return np.flatnonzero(~is_excluded)
+
+
+def _filtered_view(cube, kept_idx):
+   """Cheap output-order stand-in for `cube` restricted to `kept_idx`: 1D
+   time variables and 'time' are indexed directly (each is a single dask
+   chunk), and every 3D variable is an uncomputed placeholder of the
+   filtered shape with the original dtype/attrs/encoding. Good for
+   everything that needs metadata, 1D values or 'time' -- the template,
+   build_encoding(), radar mask, 1D writes. Never read 3D pixels from it;
+   use the unfiltered cube with _load_batch(kept_idx=) for those.
+
+   Args:
+      cube (xr.Dataset): the unfiltered virtual datacube.
+      kept_idx (np.ndarray): from _kept_layer_indices(); None returns
+         `cube` itself.
+
+   Returns:
+      xr.Dataset: view with len(kept_idx) layers.
+   """
+   if kept_idx is None:
+      return cube
+
+   vars_3d = [
+      v for v in cube.data_vars
+      if utils.Coords.TIME in cube[v].dims and cube[v].ndim == 3
+   ]
+   view = cube.drop_vars(vars_3d).isel({utils.Coords.TIME: kept_idx})
+
+   num_kept = kept_idx.size
+   for var_name in vars_3d:
+      variable = cube[var_name].variable
+      placeholder = da.empty(
+         (num_kept,) + variable.shape[1:], dtype=variable.dtype,
+         chunks=(min(max(num_kept, 1), PLACEHOLDER_TIME_CHUNK),) + variable.shape[1:]
+      )
+      view[var_name] = xr.Variable(
+         variable.dims, placeholder, attrs=variable.attrs, encoding=variable.encoding
+      )
+
+   return view[list(cube.data_vars)]
 
 
 def _fill_nan_in_place(values, fill_value):
@@ -419,7 +489,7 @@ def _upload_chunk(local_store, output_store, var_name, chunk_index):
 def _write_var_3d_and_upload(
    cube, local_store, output_store, var_name, chunk_size, total_layers,
    fill_value=None, is_radar=None, num_load_workers=None, progress=None,
-   start_layer=0
+   start_layer=0, kept_idx=None
 ):
    """Write one 3D (time,y,x) variable in half-chunk pieces via the raw
    zarr array API (not to_zarr()/the CF encoder), uploading each whole
@@ -461,6 +531,10 @@ def _write_var_3d_and_upload(
          is narrowed to [start_layer, chunk_stop); every other chunk is
          unaffected. 0 (the default) reproduces the original code path
          exactly.
+      kept_idx (np.ndarray): with sensor exclusion, `cube` is the
+         unfiltered source cube and this maps output position -> source
+         layer (see _load_batch()); chunk/shard/marker logic stays in
+         output positions. None when `cube` is already in output order.
    """
    expected_dims = (utils.Coords.TIME, utils.Coords.Y, utils.Coords.X)
    if cube[var_name].dims != expected_dims:
@@ -527,7 +601,7 @@ def _write_var_3d_and_upload(
          stop = min(start + write_span, chunk_stop)
          logging.info(f'Materializing {var_name} layers {start}:{stop} of {total_layers}')
 
-         batch = _load_batch(cube, var_name, start, stop, num_load_workers)
+         batch = _load_batch(cube, var_name, start, stop, num_load_workers, kept_idx)
          values = batch[var_name].values
          _fill_nan_in_place(values, fill_value)
          target[start:stop, :, :] = values
@@ -1063,9 +1137,13 @@ def _update_existing_cube(
    new_total_layers = cube.sizes[utils.Coords.TIME]
    logging.info(f'Opened virtual cube {input_store}: {new_total_layers} layers')
 
-   if exclude_group_ids:
-      cube = _drop_sensor_groups(cube, exclude_group_ids)
-      new_total_layers = cube.sizes[utils.Coords.TIME]
+   # Unfiltered source cube: 3D pixels are read from it by kept_idx; every
+   # other consumer below sees the cheap filtered view (see _filtered_view()).
+   source_cube = cube
+   kept_idx = _kept_layer_indices(cube, exclude_group_ids)
+   if kept_idx is not None:
+      cube = _filtered_view(source_cube, kept_idx)
+      new_total_layers = kept_idx.size
 
    incomplete = _find_incomplete_update(progress)
    if incomplete is not None:
@@ -1184,10 +1262,10 @@ def _update_existing_cube(
       )
    for var_name in vars_3d:
       _write_var_3d_and_upload(
-         cube, local_store, output_store, var_name, time_chunk, new_total_layers,
+         source_cube, local_store, output_store, var_name, time_chunk, new_total_layers,
          encoding.get(var_name, {}).get(utils.OutputFormat.fill_value),
          is_radar, num_load_workers, update_progress,
-         start_layer=old_total_layers
+         start_layer=old_total_layers, kept_idx=kept_idx
       )
 
    # DEFENSIVE ONLY -- not closing a known hole. Every reachable path above
@@ -1375,10 +1453,13 @@ def deep_copy_cube_per_var_chunk(
 
    # Before total_layers is finalized, so everything downstream (--num-layers
    # cap, run_config.json, radar mask, template) sees only the kept layers.
-   if exclude_group_ids:
+   # 3D pixels are read from the unfiltered source_cube by kept_idx; every
+   # other consumer sees the cheap filtered view (see _filtered_view()).
+   source_cube = cube
+   kept_idx = _kept_layer_indices(cube, exclude_group_ids)
+   if kept_idx is not None:
       unfiltered_layers = total_layers
-      cube = _drop_sensor_groups(cube, exclude_group_ids)
-      total_layers = cube.sizes[utils.Coords.TIME]
+      total_layers = kept_idx.size
 
       if total_layers == 0:
          # Returns before any store, progress config or marker is written,
@@ -1389,6 +1470,8 @@ def deep_copy_cube_per_var_chunk(
             f'store created at {output_store}'
          )
          return
+
+      cube = _filtered_view(source_cube, kept_idx)
 
    if num_layers > 0 and num_layers < total_layers:
       logging.info(f'Limiting to first {num_layers} of {total_layers} layers (--num-layers)')
@@ -1552,9 +1635,9 @@ def deep_copy_cube_per_var_chunk(
       # Only floats get a CF fill under build_encoding()'s convention
       # (ints use 'missing_value'; _fill_nan_in_place() no-ops for them).
       _write_var_3d_and_upload(
-         cube, local_store, output_store, var_name, time_chunk, total_layers,
+         source_cube, local_store, output_store, var_name, time_chunk, total_layers,
          encoding.get(var_name, {}).get(utils.OutputFormat.fill_value),
-         is_radar, num_load_workers, progress
+         is_radar, num_load_workers, progress, kept_idx=kept_idx
       )
 
    if not is_s3_output:
