@@ -12,7 +12,9 @@ midpoint/rounding convention as run_virtual_cube_batch.py). This script:
   exists there. If found, records its HTTPS URL, granule count (read from
   the store's root zarr.json -- Zarr v3 embeds consolidated metadata there
   instead of a separate .zmetadata file), and sets the existing
-  `datacube_exist` flag.
+  `datacube_exist` flag. If a progress directory is provided, the Zarr cube
+  is recorded only when its '_SUCCESS' marker exists there, so cubes still
+  being generated are left out.
 - Prepends the provided icechunk repo location to `icechunk_filename` and
   checks whether that path exists in S3. If found, records its S3 URL and
   sets the `icechunk_exist` flag.
@@ -24,6 +26,7 @@ import json
 import logging
 import s3fs
 
+from deep_copy_cube_progress import SUCCESS_MARKER
 from itslive_mosaics_types import GeoJsonVars
 from utils import Coords, File, S3_PREFIX
 
@@ -67,6 +70,11 @@ class DataCubeGlobalDefinition:
     # a cube is kept if either store was found.
     REDUCED_CATALOG_ZARR_ONLY = False
 
+    # Optional s3:// directory of deep-copy progress markers (the
+    # --progress-dir passed to deep_copy_cube_per_var_chunk.py). If set, a
+    # Zarr cube is only recorded when '<dir>/<cube>.zarr/_SUCCESS' exists.
+    PROGRESS_LOCATION = None
+
     def __init__(self):
         """
         Initialize object.
@@ -89,6 +97,18 @@ class DataCubeGlobalDefinition:
 
         if not self.s3.exists(zarr_s3_url):
             return False, None, None
+
+        if DataCubeGlobalDefinition.PROGRESS_LOCATION:
+            success_url = _join_s3_url(
+                DataCubeGlobalDefinition.PROGRESS_LOCATION,
+                f'{zarr_filename}/{SUCCESS_MARKER}'
+            )
+            if not self.s3.exists(success_url):
+                logging.info(
+                    f'Skipping {zarr_s3_url}: no {success_url} (generation '
+                    'not complete)'
+                )
+                return False, None, None
 
         zarr_https_url = zarr_s3_url.replace(
             DataCubeGlobalDefinition.S3_PREFIX,
@@ -226,7 +246,8 @@ def main(
     cube_definition_file: str,
     zarr_cubes_location: str,
     icechunk_cubes_location: str,
-    output_file: str
+    output_file: str,
+    progress_location: str = None
 ):
     """
     Driver to update general datacube definition file with existing
@@ -234,6 +255,7 @@ def main(
     """
     DataCubeGlobalDefinition.ZARR_CUBES_LOCATION = zarr_cubes_location
     DataCubeGlobalDefinition.ICECHUNK_CUBES_LOCATION = icechunk_cubes_location
+    DataCubeGlobalDefinition.PROGRESS_LOCATION = progress_location
 
     update_urls = DataCubeGlobalDefinition()
     update_urls(cube_definition_file, output_file)
@@ -285,6 +307,17 @@ if __name__ == '__main__':
         default='s3://its-live-data/datacubes/spatial/v2.2',
         help="Flat S3 directory that holds virtual (icechunk) datacube "
                 "repos [%(default)s]."
+    )
+    parser.add_argument(
+        '--progressDir',
+        type=str,
+        action='store',
+        default=None,
+        help="s3:// directory with deep-copy progress markers (the "
+                "--progress-dir used to generate the cubes). If provided, a "
+                "deep-copy (Zarr) cube is recorded only if its '_SUCCESS' "
+                "marker exists there, which excludes cubes still being "
+                "generated [%(default)s]."
     )
     parser.add_argument(
         '-o', '--outputFile',
@@ -360,7 +393,8 @@ if __name__ == '__main__':
         args.cubeDefinitionFile,
         args.zarrCubesLocation,
         args.icechunkCubesLocation,
-        args.outputFile
+        args.outputFile,
+        args.progressDir
     )
 
     logging.info("Done")
