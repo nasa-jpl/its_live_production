@@ -103,6 +103,30 @@ LON_LAT_PROJECTION = 'EPSG:4326'
 HTTPS_URL = 'https://its-live-data.s3.amazonaws.com/'
 S3_URL = 's3://its-live-data/'
 
+
+def bucket_urls(bucket, bucket_http):
+   """Normalize the --bucket / --bucketHTTP values to trailing-slash
+   prefixes.
+
+   Args:
+      bucket (str): S3 bucket URL, e.g. 's3://its-live-data'.
+      bucket_http (str): matching HTTPS URL of the bucket.
+
+   Returns: tuple of (s3_prefix, https_prefix), each ending in '/'.
+   """
+   return bucket.rstrip('/') + '/', bucket_http.rstrip('/') + '/'
+
+
+def s3_key(url):
+   """Bucket-relative key of an s3://bucket/key URL, whatever the bucket.
+
+   Args:
+      url (str): full s3:// URL.
+
+   Returns: str key with the scheme and bucket name removed.
+   """
+   return str(url).split('/', 3)[3]
+
 # P000 granules are placeholder/degenerate pairs (zero-offset pair with itself)
 # that never carry usable velocity data; both this script and
 # virtual_itslive_cube_per_chunk_update.py filter them out by filename suffix.
@@ -121,7 +145,8 @@ def skipped_granules_path(cube_store):
    return cube_store.rstrip('/').rstrip('.icechunk') + '_skippedGranules.json'
 
 
-def save_skipped_granules(cube_store, skipped_granules):
+def save_skipped_granules(cube_store, skipped_granules,
+                          bucket_s3=S3_URL, bucket_https=HTTPS_URL):
    """Write the skipped-granules JSON sidecar, normalizing every URL to
    https:// form (de-duplicated) so the same granule can't appear twice
    under different string forms. Shared with
@@ -132,12 +157,14 @@ def save_skipped_granules(cube_store, skipped_granules):
       cube_store (str): icechunk repository path (S3 or local).
       skipped_granules (list of str): skipped granule URLs, in s3://,
          https://, or a mix of both.
+      bucket_s3 (str): s3:// prefix (trailing slash) of the granules bucket.
+      bucket_https (str): https:// prefix (trailing slash) of the same bucket.
    """
    skipped_path = skipped_granules_path(cube_store)
    is_s3 = skipped_path.startswith('s3://')
 
    skipped_granules = list(set(
-      url.replace(S3_URL, HTTPS_URL) for url in skipped_granules
+      url.replace(bucket_s3, bucket_https) for url in skipped_granules
    ))
 
    if is_s3:
@@ -228,12 +255,6 @@ def crop_manifestarray(marr, starts, stops):
    return ManifestArray(metadata=new_metadata, chunkmanifest=new_manifest)
 
 
-# Chunk data for ITS_LIVE granules lives under this bucket prefix; manifest
-# paths are absolute s3:// URLs, but obstore range reads take a bucket-relative
-# key.
-_BUCKET_PREFIX = 's3://its-live-data/'
-
-
 def _compute_allfill_chunk_length(chunk_shape, np_dtype, zarr_dtype, fill_value, codecs):
    """Encoded byte length of an all-fill chunk -- a reference length used to
    short-circuit `_cropped_var_has_valid_data`: a chunk whose encoded length
@@ -321,7 +342,9 @@ def _cropped_var_has_valid_data(marr, netcdf_store, allfill_chunk_len):
          return True
 
       # Length matches all-fill reference; need to verify by decoding
-      key = str(path).replace(_BUCKET_PREFIX, '')
+      # manifest paths are absolute s3:// URLs; obstore range reads take a
+      # bucket-relative key
+      key = s3_key(path)
       raw = bytes(obstore.get_range(
          netcdf_store, key, start=int(offset), length=int(length)
       ))
@@ -714,7 +737,7 @@ def read_virtual_dataset(granule_url, parser, registry):
 
       # Remember the granule url
       v.attrs["granule_url"] = granule_url
-      v.attrs["granule_path"] = granule_url.replace('s3://its-live-data/', '')
+      v.attrs["granule_path"] = s3_key(granule_url)
 
    except Exception as e:
       raise RuntimeError(f'Got exception loading {granule_url=}: {e}')
@@ -902,12 +925,15 @@ def open_repo_for_append(store_path, url_prefix):
    return repo, cube
 
 
-def load_skipped_granules(cube_store):
+def load_skipped_granules(cube_store, bucket_s3=S3_URL,
+                          bucket_https=HTTPS_URL):
    """Load a cube's persistent skipped-granules JSON. Raises RuntimeError
    if no such file exists yet at `cube_store`'s expected path.
 
    Args:
       cube_store (str): icechunk repository path (S3 or local).
+      bucket_s3 (str): s3:// prefix (trailing slash) of the granules bucket.
+      bucket_https (str): https:// prefix (trailing slash) of the same bucket.
 
    Returns: set of skipped granule URLs, normalized to s3:// form.
    """
@@ -929,7 +955,7 @@ def load_skipped_granules(cube_store):
          with open(skipped_path, 'r') as f:
             skipped = json.load(f)
 
-      skipped_set = set(url.replace(HTTPS_URL, S3_URL) for url in skipped)
+      skipped_set = set(url.replace(bucket_https, bucket_s3) for url in skipped)
       logging.info(f'Loaded {len(skipped_set)} previously skipped granules from {skipped_path}')
 
       return skipped_set
@@ -948,16 +974,21 @@ def load_skipped_granules(cube_store):
       raise
 
 
-def get_existing_granule_urls(cube):
+def get_existing_granule_urls(cube, bucket_s3=S3_URL,
+                              bucket_https=HTTPS_URL):
    """Extract existing granule URLs from a datacube.
 
    Args:
       cube (xr.Dataset): the virtual datacube.
+      bucket_s3 (str): s3:// prefix (trailing slash) of the granules bucket.
+      bucket_https (str): https:// prefix (trailing slash) of the same bucket.
 
    Returns: set of granule URLs already in the cube, normalized to s3://
       form.
    """
-   urls = set(str(u).replace(HTTPS_URL, S3_URL) for u in cube[Vars.url].values)
+   urls = set(
+      str(u).replace(bucket_https, bucket_s3) for u in cube[Vars.url].values
+   )
    logging.info(f'Found {len(urls)} existing granules in cube')
 
    return urls
@@ -1268,9 +1299,15 @@ if __name__ == "__main__":
    # build_virtual_cube_subset). P000 URLs are in original "https://" form.
    p000_granules = [each for each in granules if each.endswith(P000_SUFFIX)]
 
+   # Granules bucket (--bucket/--bucketHTTP), as trailing-slash prefixes
+   bucket = args.bucket
+   url_prefix, https_prefix = bucket_urls(bucket, args.bucketHTTP)
+   # Bare bucket name, e.g. "its-live-data"
+   bucket_name = url_prefix.split('/')[2]
+
    # The rest of the granules have "s3://"" url
    granules = [
-      each.replace(HTTPS_URL, S3_URL) for each in granules \
+      each.replace(https_prefix, url_prefix) for each in granules \
       if each.endswith(P000_SUFFIX) is False
    ]
 
@@ -1284,11 +1321,6 @@ if __name__ == "__main__":
 
    logging.info(f"Processing {len(granules)} granules")
 
-   bucket = args.bucket
-   bucketHTTP = args.bucketHTTP
-
-   # "s3://its-live-data/"
-   url_prefix = bucket + os.sep
    store_path = args.output_store
 
    # Determine if output is S3 or local filesystem
@@ -1333,7 +1365,9 @@ if __name__ == "__main__":
             f'Found existing cube with {len(existing_cube.time)} time layers '
             f'at {store_path}; appending new granules to it'
          )
-         existing_urls = get_existing_granule_urls(existing_cube)
+         existing_urls = get_existing_granule_urls(
+            existing_cube, url_prefix, https_prefix
+         )
 
          # Raises if the existing cube already holds duplicates -- it predates
          # the time-collision fix and must be regenerated from scratch, not
@@ -1354,7 +1388,9 @@ if __name__ == "__main__":
    # those granules' S3 existence/validity on this run would be pure wasted
    # work, so exclude them regardless of repo_exists.
    try:
-      existing_skipped = load_skipped_granules(store_path)
+      existing_skipped = load_skipped_granules(
+         store_path, url_prefix, https_prefix
+      )
    except RuntimeError:
       logging.info(f'No existing skipped-granules file yet for {store_path}')
       existing_skipped = set()
@@ -1366,7 +1402,9 @@ if __name__ == "__main__":
       granules, _ = _filter_processed_granules(
          granules, existing_skipped, existing_urls, len(skipped_granules))
       skipped_granules = list(set(skipped_granules) | existing_skipped)
-      save_skipped_granules(store_path, skipped_granules)
+      save_skipped_granules(
+         store_path, skipped_granules, url_prefix, https_prefix
+      )
 
    batch_size = args.batch_size
    batches = [granules[i:i + batch_size] for i in range(0, len(granules), batch_size)]
@@ -1382,7 +1420,7 @@ if __name__ == "__main__":
    )
 
    netcdf_store = S3Store(
-      bucket="its-live-data",
+      bucket=bucket_name,
       region="us-west-2",
       skip_signature=True,
    )
@@ -1411,7 +1449,9 @@ if __name__ == "__main__":
 
       if cube is None:
          logging.info(f'Batch {batch_num}/{num_batches}: no valid data, nothing committed')
-         save_skipped_granules(store_path, skipped_granules)
+         save_skipped_granules(
+            store_path, skipped_granules, url_prefix, https_prefix
+         )
          continue
 
       # Ties every commit from this run together so they can be identified
@@ -1476,9 +1516,14 @@ if __name__ == "__main__":
          # Set S3 and URL attributes based on output location
          if is_s3_output:
             cube.attrs[utils.OutputFormat.s3] = store_path
-            # Convert s3:// to https:// URL
-            cube.attrs[utils.OutputFormat.url] = store_path.replace(
-               bucket, bucketHTTP
+            # Convert s3://<output bucket>/key to the https:// URL of
+            # that same (output) bucket, which may differ from the
+            # granules bucket
+            out_bucket, _, out_key = store_path.replace(
+               utils.S3_PREFIX, ''
+            ).partition('/')
+            cube.attrs[utils.OutputFormat.url] = (
+               f'https://{out_bucket}.s3.amazonaws.com/{out_key}'
             )
 
          else:
@@ -1619,7 +1664,9 @@ if __name__ == "__main__":
       # Save skipped granules to JSON file with _skippedGranules.json postfix
       # after every committed batch, so progress survives a mid-run failure
       # on a later batch.
-      save_skipped_granules(store_path, skipped_granules)
+      save_skipped_granules(
+         store_path, skipped_granules, url_prefix, https_prefix
+      )
 
    # cube_initialized, not `repo is not None`: `repo` can be a non-None but
    # still-empty handle (open_repo_for_append's GroupNotFoundError case) if
