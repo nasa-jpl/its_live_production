@@ -104,17 +104,20 @@ HTTPS_URL = 'https://its-live-data.s3.amazonaws.com/'
 S3_URL = 's3://its-live-data/'
 
 
-def bucket_urls(bucket, bucket_http):
-   """Normalize the --bucket / --bucketHTTP values to trailing-slash
-   prefixes.
+def bucket_urls(bucket):
+   """Derive the s3:// and https:// prefixes of a bucket from --bucket.
 
    Args:
       bucket (str): S3 bucket URL, e.g. 's3://its-live-data'.
-      bucket_http (str): matching HTTPS URL of the bucket.
 
-   Returns: tuple of (s3_prefix, https_prefix), each ending in '/'.
+   Returns: tuple of (s3_prefix, https_prefix), each ending in '/',
+      e.g. ('s3://its-live-data/',
+      'https://its-live-data.s3.amazonaws.com/').
    """
-   return bucket.rstrip('/') + '/', bucket_http.rstrip('/') + '/'
+   s3_prefix = bucket.rstrip('/') + '/'
+   bucket_name = s3_prefix.split('/')[2]
+
+   return s3_prefix, f'https://{bucket_name}.s3.amazonaws.com/'
 
 
 def s3_key(url):
@@ -1125,12 +1128,6 @@ if __name__ == "__main__":
       help="S3 bucket URL [%(default)s]"
    )
    parser.add_argument(
-      "--bucketHTTP",
-      type=str,
-      default="https://its-live-data.s3.amazonaws.com",
-      help="S3 bucket HTTP URL [%(default)s]"
-   )
-   parser.add_argument(
       '-t', '--threads',
       type=int,
       default=8,
@@ -1299,9 +1296,9 @@ if __name__ == "__main__":
    # build_virtual_cube_subset). P000 URLs are in original "https://" form.
    p000_granules = [each for each in granules if each.endswith(P000_SUFFIX)]
 
-   # Granules bucket (--bucket/--bucketHTTP), as trailing-slash prefixes
+   # Granules bucket (--bucket) as s3:// and https:// prefixes
    bucket = args.bucket
-   url_prefix, https_prefix = bucket_urls(bucket, args.bucketHTTP)
+   url_prefix, https_prefix = bucket_urls(bucket)
    # Bare bucket name, e.g. "its-live-data"
    bucket_name = url_prefix.split('/')[2]
 
